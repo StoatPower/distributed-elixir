@@ -210,4 +210,52 @@ This is fanstically better, but still far from ideal! How do we handle dynamic I
 
 ### Automatically cluster formation with `libcluster`!
 
-[libcluster](https://hexdocs.pm/libcluster/readme.html) provides a mechanism for automatically forming clusters of Erlang nodes, with either static or dynamic node membership, offering a wide variety of strategies and even letting you create your own.
+[libcluster](https://hexdocs.pm/libcluster/readme.html) provides a mechanism for automatically forming clusters of Erlang nodes, with either static or dynamic node membership, offering a wide variety of strategies and even letting you create your own. When using `libcluster` we can get rid of the `sys.config` file, as the libary will take its place (and more).
+
+Starting with a new project `mix new libcluster_cluster --sup`, copy over the same files except for the `sys.config` file and change the module names to match the new project name.
+
+Now add libcluster as a dep to `mix.exs` and run `mix deps.get`.
+
+Libcluster allows several different [strategies](https://hexdocs.pm/libcluster/readme.html#clustering) to pick from, but we will just explore [Epmd](https://hexdocs.pm/libcluster/Cluster.Strategy.Epmd.html), which is Erlang's built-in distribution protocol.
+
+Now add the libcluster supervisor and topology config to the application supervisor.
+
+```
+defmodule LibclusterCluster.Application do
+  # See https://hexdocs.pm/elixir/Application.html
+  # for more information on OTP Applications
+  @moduledoc false
+
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      {Cluster.Supervisor, [topologies(), [name: LibclusterCluster.ClusterSupervisor]]},
+      LibclusterCluster.Observer,
+      LibclusterCluster.Ping
+    ]
+
+    # See https://hexdocs.pm/elixir/Supervisor.html
+    # for other strategies and supported options
+    opts = [strategy: :one_for_one, name: LibclusterCluster.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+
+  defp topologies() do
+    [
+      example: [
+        strategy: Cluster.Strategy.Epmd,
+        config: [
+          hosts: [
+            :"n1@127.0.0.1",
+            :"n2@127.0.0.1"
+          ]
+        ]
+      ]
+    ]
+  end
+end
+```
+
+Now you can restart your nodes with out the `--erl` flag and it will work the same!
