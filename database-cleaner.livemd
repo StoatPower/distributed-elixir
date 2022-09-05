@@ -1,0 +1,458 @@
+# Database Cleaner
+
+## Periodic Single Process and 3 Global Registries
+
+### Goal:
+
+In this tutorial, we are going to implement a singleton process across the cluster that executes a periodic task and restarts in any node when it dies or starts in a new node when the current node where it is running goes down.
+
+The tricky part of making a process unique across the cluster is registering it using a unique name in a global registry. There are some global registries out there, including `:global`, `swarm`, and `horde`. All have caveats and tradeoffs. *You probably should not use them to store data.*
+
+Our scenario will only be in charge of executing a periodic task, like deleting outdated data from a database, so we should be ok if something goes wrong since it will not affect our main business logic. We will first start with the built-in [Registry](https://hexdocs.pm/elixir/Registry.html) using the `:global` naming strategy. We will then iterate by incorporating both the Swarm and Horde alternatives.
+
+<!-- livebook:{"break_markdown":true} -->
+
+####
+
+<!-- livebook:{"break_markdown":true} -->
+
+### DB cleaner using `:global` registry
+
+The built-in [`:global`](https://www.erlang.org/doc/man/global.html) name registry stores names in a table locally on every node, syncing them on any table or cluster topology change.
+
+Start by creating a new project:
+
+```
+mix new global_background_job --sup
+```
+
+...and our only depenedency of `libcluster` to the mix file and configure it with the Gossip strategy:
+
+```
+  def start(_type, _args) do
+    children = [
+      {Cluster.Supervisor, [topologies(), [
+        name: GlobalBackgroundJob.ClusterSupervisor
+      ]]}
+    ]
+    ...
+  end
+
+  defp topologies() do
+    [
+      background_job: [
+        strategy: Cluster.Strategy.Gossip
+      ]
+    ]
+  end
+```
+
+#### Gossip Strategy
+
+The gossip strategy auto-discovers new nodes, letting us add any number of nodes to the cluster without defining them statically.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### The Database Cleaner
+
+Now we implement the database cleaner as a GenServer.
+
+```
+defmodule GlobalBackgroundJob.DatabaseCleaner do
+  use GenServer
+  require Logger
+  
+  alias __MODULE__.Runner
+  
+  @impl true
+  def init(args \\ []) do
+    timeout = Keyword.get(args, :timeout)
+    
+    schedule(timeout)
+    
+    {:ok, timeout}
+  end
+  
+  @impl true
+  def handle_info(:execute, timeout) do
+    Task.start(Runner, :execute, [])
+    
+    schedule(timeout)
+    
+    {:noreply, timeout}
+  end
+  
+  defp schedule(timeout) do
+    Process.send_after(self(), :execute, timeout)
+  end
+end
+```
+
+The implementation takes a `timeout` value from the `init/1` configuration, calling `schedule/1` with it and setting it as the server state. The `schedule/1` function takes the timeout value and calls `Process.send_after(self(), :execute, timeout)`. Finally, the `handle_info/2` callback takes the `timeout` value from the state and spawns a new task (yet to be defined) and then calls `schedule/1` again, building up the periodic loop.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### The fake Runner module
+
+```
+defmodule GlobalBackgroundJob.DatabaseCleaner.Runner do
+  require Logger
+
+  def execute do
+    random = :rand.uniform(1_000)
+
+    Process.sleep(random)
+
+    Logger.info("#{__MODULE__} #{random} records deleted")
+  end
+end
+```
+
+This module fakes deleting data from a database, logging a message with the elimination count. Why use a `Task` for this action? Implementing these kinds of workers as simply as possible is a good idea, adding only the necessary functionality to handle messages, putting any other business logic in the corresponding module, separating concerns and responsibilities. The worker module is only in charge of spawning the task and scheduling the next run, not caring about the task result.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Running it in IEx
+
+```
+iex(1)> GenServer.start_link(GlobalBackgroundJob.DatabaseCleaner, [timeout: 1000])
+
+[info]  ---- [nonode@nohost] Elixir.GlobalBackgroundJob.DatabaseCleaner starting
+[info]  ---- [nonode@nohost] Elixir.GlobalBackgroundJob.DatabaseCleaner scheduling for 1000ms
+[info]  ---- [nonode@nohost] Elixir.GlobalBackgroundJob.DatabaseCleaner deleting outdated records...
+[info]  ---- [nonode@nohost] Elixir.GlobalBackgroundJob.DatabaseCleaner scheduling for 1000ms
+[info]  Elixir.GlobalBackgroundJob.DatabaseCleaner.Runner 948 records deleted
+[info]  ---- [nonode@nohost] Elixir.GlobalBackgroundJob.DatabaseCleaner deleting outdated records...
+```
+
+So far so good.
+
+If we add the `DatabaseCleaner` to the application's main supervision tree and start several nodes, the module will run on each of them, and we don't want that. So how can we register it globally and only allow a single instance of the process across the cluster?
+
+The answer is a new `GenServer` which spawns the database cleaner process, registering it globally using `:global`, and monitors it, restarting the process again if it fails.
+
+```
+defmodule GlobalBackgroundJob.DatabaseCleaner.Starter do
+  use GenServer
+
+  alias GlobalBackgroundJob.DatabaseCleaner
+
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  @impl true
+  def init(opts) do
+    pid = start_and_monitor(opts)
+
+    {:ok, {pid, opts}}
+  end
+
+  @impl true
+  def handle_info({:DOWN, _, :process, pid, _reason}, {pid, opts} = state) do
+    {:noreply, {start_and_monitor(opts), opts}}
+  end
+
+  defp start_and_monitor(opts) do
+    pid =
+      case GenServer.start_link(DatabaseCleaner, opts, name: {:global, DatabaseCleaner}) do
+        {:ok, pid} ->
+          pid
+
+        {:error, {:already_started, pid}} ->
+          pid
+      end
+
+    Process.monitor(pid)
+
+    pid
+  end
+end
+```
+
+Its `start_link/1` function expects the configuration options for the database cleaner process. While starting the singleton process, its `init/1` function builds its internal state and calls `start_and_monitor/1`, which takes the opts to start the database cleaner process, using `{:global, name}` to register it.
+
+Whether spawning the database cleaner process succeeds or fails (because it has already started in a different node), it takes its pid, assigns it to its internal state, and monitors it. Finally, it implements the `handle_info({:DOWN, ...` callback, which will receive the corresponding message if the monitored process dies, calling again `start_and_monitor/1` to restart it and begin the monitor loop.
+
+Let's update our application module, so it starts a singleton process on the service start:
+
+```
+  def start(_type, _args) do
+    children = [
+      {Cluster.Supervisor, [topologies(), [
+        name: GlobalBackgroundJob.ClusterSupervisor
+      ]]},
+      {GlobalBackgroundJob.DatabaseCleaner.Starter, [
+        timeout: :timer.seconds(2)
+      ]}
+    ]
+    ...
+
+  end
+```
+
+Now if you start the app in two terminals, you will see it run in the first one only. Then if you close first terminal, second terminal will start reporting progress.
+
+You can use the following commands to get more info
+
+```
+iex> :global.registered_names
+[GlobalBackgroundJob.DatabaseCleaner]
+iex> :global.whereis_name GlobalBackgroundJob.DatabaseCleaner
+#PID<...>
+```
+
+## The Database Cleaner using Horde
+
+### What is Horde?
+
+Horde is a globally distributed registry and dynamic supervisor architected to handle dynamic node membership and creating/removing large volumnes of process registrations in short time windows.
+
+Create a new project and add both libcluster and horde to mix.exs.
+
+```
+mix new horde_background_job --sup
+```
+
+Run `mix deps.get` and now lets configure the Application the same way we did for the previous example.
+
+Suppose we want Horde to work in a dynamic cluster like in our case. We need to add three different modules to our application, which correspond to a supervisor, a registry, and a node listener which sticks everything together.
+
+### Let's start with the Supervisor
+
+```
+defmodule HordeBackgroundJob.HordeSupervisor do
+  use Horde.DynamicSupervisor
+
+  def start_link(_) do
+    Horde.DynamicSupervisor.start_link(__MODULE__, [strategy: :one_for_one], name: __MODULE__)
+  end
+
+  @impl true
+  def init(init_arg) do
+    [members: members()]
+    |> Keyword.merge(init_arg)
+    |> Horde.DynamicSupervisor.init()
+  end
+
+  @impl true
+  def start_child(child_spec) do
+    Horde.DynamicSupervisor.start_child(__MODULE__, child_spec)
+  end
+
+  defp members() do
+    Enum.map([Node.self() | Node.list()], &{__MODULE__, &1})
+  end
+end
+```
+
+Using [Horde.DynamicSupervisor](https://hexdocs.pm/horde/Horde.DynamicSupervisor.html) under the hood, it computes all the members in the cluster while starting. We have also added the `start_child(child_spec)` function, convenient for creating a supervising new processes.
+
+### Adding the Regsitry module
+
+```
+defmodule HordeBackgroundJob.HordeRegistry do
+  use Horde.Registry
+
+  def start_link(_) do
+    Horde.Registry.start_link(__MODULE__, [keys: :unique], name: __MODULE__)
+  end
+
+  @impl true
+  def init(init_arg) do
+    [members: members()]
+    |> Keyword.merge(init_arg)
+    |> Horde.Registry.init()
+  end
+
+  defp members() do
+    Enum.map([Node.self() | Node.list()], &{__MODULE__, &1})
+  end
+end
+```
+
+As before, the registry starts a [Horde.Registry](https://hexdocs.pm/horde/Horde.Registry.html#content) computing all the available nodes. How do the supervisor and registry consider changes in the cluster topology when nodes get added or removed?
+
+### Adding the node Observer module
+
+```
+defmodule HordeBackgroundJob.NodeObserver do
+  use GenServer
+
+  alias HordeBackgroundJob.{HordeRegistry, HordeSupervisor}
+
+  def start_link(_), do: GenServer.start_link(__MODULE__, [])
+
+  @impl true
+  def init(_) do
+    :net_kernel.monitor_nodes(true, node_type: :visible)
+
+    {:ok, nil}
+  end
+
+  @impl true
+  def handle_info({:nodeup, _node, _node_type}, state) do
+    set_members(HordeRegistry)
+    set_members(HordeSupervisor)
+
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info({:nodedown, _node, _node_type}, state) do
+    set_members(HordeRegistry)
+    set_members(HordeSupervisor)
+
+    {:noreply, state}
+  end
+
+  defp set_members(name) do
+    members = Enum.map([Node.self() | Node.list()], &{name, &1})
+
+    :ok = Horde.Cluster.set_members(name, members)
+  end
+end
+```
+
+The node observer module is a simple GenServer that subscribes to the cluster's changes  using `:net_kernel.monitor_nodes/2` just like in the first part of the series. On receiving any change, it gets the current available nodes and updates both the supervisor and registry using `Horde.Cluster.set_members(name, members)`.
+
+### Now we just add it to the main supervision tree
+
+```
+  def start(_type, _args) do
+    children = [
+      # Starts a worker by calling: HordeBackgroundJob.Worker.start_link(arg)
+      # {HordeBackgroundJob.Worker, arg}
+      {Cluster.Supervisor, [topologies(), [name: HordeBackgroundJob.CLusterSupervisor]]}
+      HordeBackgroundJob.HordeRegistry,
+      HordeBackgroundJob.HordeSupervisor,
+      HordeBackgroundJob.NodeObserver
+    ]
+
+  ...
+```
+
+### Copy over the DatabaseCleaner and DatabaseCleaner.Runner modules
+
+But with a few changes for DatabaseCleaner...
+
+```
+defmodule HordeBackgroundJob.DatabaseCleaner do
+  use GenServer
+  require Logger
+
+  alias __MODULE__.Runner
+
+  @default_timeout :timer.seconds(2)
+
+  def start_link(opts) do
+    name = Keyword.get(opts, :name, __MODULE__)
+    timeout = Keyword.get(opts, :timeout, @default_timeout)
+
+    GenServer.start_link(__MODULE__, timeout, name: name)
+  end
+
+  @impl true
+  def init(timeout) do
+    schedule(timeout)
+
+    {:ok, timeout}
+  end
+
+  @impl true
+  def handle_info(:execute, timeout) do
+    log("deleting outdated records...")
+
+    Task.start(Runner, :execute, [])
+
+    schedule(timeout)
+
+    {:noreply, timeout}
+  end
+
+  defp schedule(timeout) do
+    log("scheduling for #{timeout}ms...")
+
+    Process.send_after(self(), :execute, timeout)
+  end
+
+  defp log(text) do
+    Logger.info("----[#{node()}-#{inspect(self())}] #{__MODULE__} #{text}")
+  end
+end
+
+```
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Add the Starter module
+
+And now we recreate the Starter module
+
+```
+defmodule HordeBackgroundJob.DatabaseCleaner.Starter do
+  require Logger
+
+  alias HordeBackgroundJob.{DatabaseCleaner, HordeRegistry, HordeSupervisor}
+
+  def child_spec(opts) do
+    %{
+      id: __MODULE__,
+      start: {__MODULE__, :start_link, [opts]},
+      type: :worker,
+      restart: :temporary,
+      shutdown: 500
+    }
+  end
+
+  def start_link(opts) do
+    name =
+      opts
+      |> Keyword.get(:name, DatabaseCleaner)
+      |> via_tuple()
+
+    new_opts = Keyword.put(opts, :name, name)
+
+    child_spec = %{
+      id: DatabaseCleaner,
+      start: {DatabaseCleaner, :start_link, [new_opts]}
+    }
+
+    HordeSupervisor.start_child(child_spec)
+
+    :ignore
+  end
+
+  def whereis(name \\ DatabaseCleaner) do
+    name
+    |> via_tuple()
+    |> GenServer.whereis()
+  end
+
+  defp via_tuple(name) do
+    {:via, Horde.Registry, {HordeRegistry, name}}
+  end
+end
+```
+
+Using the same fake GenServer technique we did in the swarm implementation, it takes the name from the received options and builds a tuple in the form of `{:via, Horde.Registry, {HordeRegistry, name}}` to set it again and use the resulting options to call the `HordeSupervisor.start_child(child_spec)` function that we defined previously.
+
+The tuple containing the name specifies how we want to register the process, in our case using the `Horde.Registry` under the `HordeBackgroundJobs.HordeRegsitry`. We have also defined a `whereis/1` function to help us finding the process while testing.
+
+Let's add the starter module to the application start:
+
+```
+  def start(_type, _args) do
+    children = [
+      # Starts a worker by calling: HordeBackgroundJob.Worker.start_link(arg)
+      # {HordeBackgroundJob.Worker, arg}
+      {Cluster.Supervisor, [topologies(), [name: HordeBackgroundJob.CLusterSupervisor]]}
+      HordeBackgroundJob.HordeRegistry,
+      HordeBackgroundJob.HordeSupervisor,
+      HordeBackgroundJob.NodeObserver,
+      {HordeBackgroundJob.DatabaseCleaner.Starter,
+        [name: HordeBackgroundJob.DatabaseCleaner, timeout: :timer.seconds(2)]}
+    ]
+  
+  ...
+```

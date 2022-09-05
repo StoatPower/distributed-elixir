@@ -1,6 +1,6 @@
 # Real-World Distributed Elixir Examples
 
-## Part 1 - Simple Cluster
+## Part 1 - Simple Cluster and Libcluster
 
 > This livebook follows a series of posts by BigArdOne (presumably) starting with [Part 1](https://bigardone.dev/blog/2021/05/22/three-real-world-examples-of-distributed-elixir-pt-1)
 
